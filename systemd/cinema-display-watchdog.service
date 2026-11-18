@@ -1,0 +1,29 @@
+[Unit]
+Description=Cinema display hotplug recovery watchdog
+Documentation=https://github.com/CrumbByte/Watchdog-media
+After=systemd-logind.service display-manager.service
+Wants=display-manager.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/cinema-display-watchdog
+ExecStart=/usr/local/sbin/cinema-display-watchdog
+Restart=always
+RestartSec=5s
+TimeoutStopSec=10s
+
+# The service needs the host system bus to restart SDDM and must be able to
+# query the cinema user's Wayland session. It does not need network access.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

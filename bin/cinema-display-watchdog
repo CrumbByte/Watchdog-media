@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Watch and recover the KDE cinema display after repeated DRM hotplug failures.
+
+This is a host utility. It does not interact with Docker or media containers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import os
+import pwd
+import re
+import selectors
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+USER = os.getenv("CINEMA_USER", "cinema")
+CONNECTOR = os.getenv("DRM_CONNECTOR", "card1-DP-1")
+SYSFS_STATUS = Path("/sys/class/drm") / CONNECTOR / "status"
+OUTPUT_NAME = os.getenv("KSCREEN_OUTPUT", CONNECTOR.split("-", 1)[-1])
+EVENT_WINDOW = int(os.getenv("EVENT_WINDOW_SECONDS", "120"))
+EVENT_THRESHOLD = int(os.getenv("EVENT_THRESHOLD", "3"))
+EVENT_DEDUP = int(os.getenv("EVENT_DEDUP_SECONDS", "8"))
+STABLE_SECONDS = int(os.getenv("CONNECTED_STABLE_SECONDS", "15"))
+COOLDOWN_SECONDS = int(os.getenv("RESTART_COOLDOWN_SECONDS", "600"))
+DRY_RUN = os.getenv("DRY_RUN", "0").lower() in {"1", "yes", "true", "on"}
+
+ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+NO_OUTPUT_TEXT = "There are no outputs - creating placeholder screen"
+
+
+def log(message: str) -> None:
+    print(f"cinema-display-watchdog: {message}", flush=True)
+
+
+def connector_status() -> str:
+    try:
+        return SYSFS_STATUS.read_text(encoding="ascii").strip()
+    except OSError as exc:
+        log(f"cannot read {SYSFS_STATUS}: {exc}")
+        return "unknown"
+
+
+def cinema_environment() -> tuple[list[str], dict[str, str]]:
+    account = pwd.getpwnam(USER)
+    runtime = Path(f"/run/user/{account.pw_uid}")
+    wayland = sorted(
+        path.name
+        for path in runtime.glob("wayland-*")
+        if not path.name.endswith(".lock") and path.is_socket()
+    )
+    if not wayland:
+        raise RuntimeError(f"no Wayland socket found in {runtime}")
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "HOME": account.pw_dir,
+            "USER": USER,
+            "LOGNAME": USER,
+            "XDG_RUNTIME_DIR": str(runtime),
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus",
+            "WAYLAND_DISPLAY": wayland[0],
+            "LC_ALL": "C.UTF-8",
+        }
+    )
+    prefix = ["/usr/sbin/runuser", "-u", USER, "--"]
+    return prefix, env
+
+
+def kscreen_output_is_enabled() -> bool | None:
+    """Return True/False for the configured output, or None if it cannot be queried."""
+    try:
+        prefix, env = cinema_environment()
+        result = subprocess.run(
+            prefix + ["/usr/bin/kscreen-doctor", "-o"],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=12,
+            check=False,
+        )
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        log(f"KScreen query unavailable: {exc}")
+        return None
+
+    output = ANSI_RE.sub("", result.stdout + "\n" + result.stderr)
+    if result.returncode != 0:
+        log(f"KScreen query failed with status {result.returncode}: {output.strip()}")
+        return None
+
+    blocks = re.split(r"(?=^Output: )", output, flags=re.MULTILINE)
+    for block in blocks:
+        first_line = block.splitlines()[0] if block.splitlines() else ""
+        if first_line.startswith("Output: ") and re.search(
+            rf"\b{re.escape(OUTPUT_NAME)}\b", first_line
+        ):
+            return bool(re.search(r"^\s*enabled\s*$", block, flags=re.MULTILINE))
+    return False
+
+
+def restart_display_manager(reason: str) -> bool:
+    log(f"recovery requested: {reason}")
+    if DRY_RUN:
+        log("DRY_RUN is enabled; sddm.service was not restarted")
+        return True
+
+    result = subprocess.run(
+        ["/usr/bin/systemctl", "restart", "sddm.service"],
+        text=True,
+        capture_output=True,
+        timeout=45,
+        check=False,
+    )
+    if result.returncode == 0:
+        log("sddm.service restarted successfully")
+        return True
+
+    detail = (result.stderr or result.stdout).strip()
+    log(f"failed to restart sddm.service: {detail}")
+    return False
+
+
+def start_journal_follow(uid: int) -> subprocess.Popen[str]:
+    return subprocess.Popen(
+        [
+            "/usr/bin/journalctl",
+            "--follow",
+            "--lines=0",
+            "--output=cat",
+            f"_UID={uid}",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+
+
+def run_daemon() -> int:
+    try:
+        uid = pwd.getpwnam(USER).pw_uid
+    except KeyError:
+        log(f"user does not exist: {USER}")
+        return 1
+
+    log(
+        f"watching {SYSFS_STATUS} and KDE logs; threshold={EVENT_THRESHOLD} "
+        f"events/{EVENT_WINDOW}s, cooldown={COOLDOWN_SECONDS}s"
+    )
+
+    events: collections.deque[float] = collections.deque()
+    last_event = 0.0
+    last_restart = 0.0
+    pending_check = False
+    connected_since: float | None = None
+    previous_status = connector_status()
+
+    journal = start_journal_follow(uid)
+    if journal.stdout is None:
+        log("journal follower has no stdout")
+        return 1
+    selector = selectors.DefaultSelector()
+    selector.register(journal.stdout, selectors.EVENT_READ)
+
+    def record_event(source: str, now: float) -> None:
+        nonlocal last_event, pending_check
+        if now - last_event < EVENT_DEDUP:
+            return
+        last_event = now
+        events.append(now)
+        while events and now - events[0] > EVENT_WINDOW:
+            events.popleft()
+        pending_check = True
+        log(f"display-loss event from {source}; recent event count={len(events)}")
+
+    try:
+        while True:
+            now = time.monotonic()
+
+            if journal.poll() is not None:
+                log("journal follower exited; restarting it")
+                selector.close()
+                journal = start_journal_follow(uid)
+                if journal.stdout is None:
+                    time.sleep(5)
+                    continue
+                selector = selectors.DefaultSelector()
+                selector.register(journal.stdout, selectors.EVENT_READ)
+
+            for key, _ in selector.select(timeout=1.0):
+                line = key.fileobj.readline()
+                if NO_OUTPUT_TEXT in line:
+                    record_event("KDE no-output report", time.monotonic())
+
+            status = connector_status()
+            now = time.monotonic()
+            if status != previous_status:
+                log(f"connector changed: {previous_status} -> {status}")
+                if status == "disconnected" or previous_status == "disconnected":
+                    record_event("DRM connector transition", now)
+                previous_status = status
+
+            if status == "connected":
+                if connected_since is None:
+                    connected_since = now
+            else:
+                connected_since = None
+
+            while events and now - events[0] > EVENT_WINDOW:
+                events.popleft()
+
+            if not pending_check or connected_since is None:
+                continue
+            if now - connected_since < STABLE_SECONDS:
+                continue
+
+            enabled = kscreen_output_is_enabled()
+            rapid_flap = len(events) >= EVENT_THRESHOLD
+            missing_output = enabled is False
+
+            if enabled is None:
+                # The desktop may still be starting. Retry instead of forcing a restart.
+                connected_since = now
+                continue
+
+            if not rapid_flap and not missing_output:
+                log("connector and KScreen output recovered normally")
+                pending_check = False
+                continue
+
+            if now - last_restart < COOLDOWN_SECONDS:
+                remaining = int(COOLDOWN_SECONDS - (now - last_restart))
+                log(f"recovery suppressed by cooldown ({remaining}s remaining)")
+                pending_check = False
+                continue
+
+            reasons = []
+            if rapid_flap:
+                reasons.append(f"{len(events)} display-loss events in {EVENT_WINDOW}s")
+            if missing_output:
+                reasons.append(f"{OUTPUT_NAME} is absent or disabled in KScreen")
+
+            if restart_display_manager("; ".join(reasons)):
+                last_restart = time.monotonic()
+                events.clear()
+                pending_check = False
+                connected_since = None
+                previous_status = connector_status()
+
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        journal.terminate()
+        try:
+            journal.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            journal.kill()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--check", action="store_true", help="show current display health")
+    group.add_argument("--recover", action="store_true", help="restart the cinema display manager")
+    args = parser.parse_args()
+
+    if args.check:
+        status = connector_status()
+        enabled = kscreen_output_is_enabled()
+        print(f"connector={status} kscreen_enabled={enabled}")
+        return 0 if status == "connected" and enabled is True else 1
+    if args.recover:
+        return 0 if restart_display_manager("manual recovery") else 1
+    return run_daemon()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

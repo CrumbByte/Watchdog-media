@@ -1,0 +1,17 @@
+# Dedicated KDE/Wayland cinema account.
+CINEMA_USER=cinema
+
+# DRM connector directory under /sys/class/drm and its KScreen output name.
+DRM_CONNECTOR=card1-DP-1
+KSCREEN_OUTPUT=DP-1
+
+# Restart SDDM only after repeated output losses. Isolated TV power/source
+# changes are allowed to recover normally.
+EVENT_THRESHOLD=3
+EVENT_WINDOW_SECONDS=120
+EVENT_DEDUP_SECONDS=8
+CONNECTED_STABLE_SECONDS=15
+RESTART_COOLDOWN_SECONDS=600
+
+# Set to 1 to log recovery decisions without restarting SDDM.
+DRY_RUN=0
