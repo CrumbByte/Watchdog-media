@@ -1,8 +1,7 @@
 # Watchdog Media
 
-Host-side recovery tooling for the cinema display attached to the media server.
-It is intentionally separate from the media containers and does not change
-Jellyfin, MPV Shim, Docker, or Arcane behavior.
+Source of truth for the media server's host-side cinema recovery tooling and
+Arcane-managed media Docker project.
 
 ## Why this exists
 
@@ -48,6 +47,7 @@ The thresholds are in `config/cinema-display-watchdog.default`.
 - `config/cinema-display-watchdog.default` — configuration template
 - `install.sh` — installer; it does not enable the service unless passed
   `--enable`
+- `arcane/media/compose.yaml` — GitOps source for Arcane's `media` project
 
 ## Review without changing the host
 
@@ -111,8 +111,18 @@ sudo rm -f /etc/default/cinema-display-watchdog
 sudo systemctl daemon-reload
 ```
 
+## Arcane media project
+
+Arcane pulls `arcane/media/compose.yaml` from `main` and redeploys the `media`
+project after a successful sync. Foreseerr follows its stable `latest` image tag,
+allowing Arcane to detect future releases by digest instead of remaining pinned
+to an obsolete version tag.
+
+The compose file contains no secrets. Runtime secrets remain in host-mounted
+files or Arcane-managed environment configuration and must not be committed.
+
 ## Deployment policy
 
-This repository is the source of truth. Changes should be committed and pushed
-to GitHub before any host installation. The service is host-native by design;
-the currently running Arcane media project does not need to be reloaded.
+This repository is the source of truth. Changes must be committed and pushed to
+GitHub before host installation or Arcane deployment. The watchdog remains
+host-native so it continues working when Docker or Arcane is unavailable.

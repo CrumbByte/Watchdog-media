@@ -1,0 +1,249 @@
+name: media
+
+services:
+  jellyfin:
+    image: jellyfin/jellyfin:latest
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges=true]
+    pids_limit: 512
+    mem_limit: 6g
+    cpus: 4
+    group_add: ["44", "993"]
+    devices:
+      - /dev/dri:/dev/dri
+    tmpfs:
+      - /tmp:uid=1000,gid=1000,mode=0750,noexec,nosuid,nodev
+    environment:
+      TZ: Europe/Riga
+    ports:
+      - "8096:8096/tcp"
+      - "7359:7359/udp"
+    volumes:
+      - /srv/jellyfin/config:/config
+      - /srv/jellyfin/cache:/cache
+      - /srv/media/movies:/media/movies:ro
+      - /srv/media/tv:/media/tv:ro
+    restart: unless-stopped
+    networks: [requests, dokploy-network]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: dokploy-network
+      traefik.http.routers.jellyfin.entrypoints: web
+      traefik.http.routers.jellyfin.middlewares: redirect-to-https@file
+      traefik.http.routers.jellyfin.rule: Host(`jellyfin.saulix.com`)
+      traefik.http.routers.jellyfin-websecure.entrypoints: websecure
+      traefik.http.routers.jellyfin-websecure.rule: Host(`jellyfin.saulix.com`)
+      traefik.http.routers.jellyfin-websecure.service: jellyfin
+      traefik.http.routers.jellyfin-websecure.tls: "true"
+      traefik.http.services.jellyfin.loadbalancer.server.port: "8096"
+
+  seerr:
+    # Foreseerr is Seerr-compatible and adds MDBList-powered IMDb/RT/Metacritic filters.
+    # Track the stable moving tag so Arcane can detect and roll future releases by digest.
+    image: ghcr.io/selmant/foreseerr:latest
+    user: "1000:1000"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges=true]
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 1
+    tmpfs:
+      - /tmp:uid=1000,gid=1000,mode=0750,noexec,nosuid,nodev
+    environment:
+      TZ: Europe/Riga
+      LOG_LEVEL: info
+    volumes:
+      - /srv/seerr/config:/app/config
+    restart: unless-stopped
+    networks: [requests, dokploy-network]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: dokploy-network
+      traefik.http.routers.seerr.entrypoints: web
+      traefik.http.routers.seerr.middlewares: redirect-to-https@file
+      traefik.http.routers.seerr.rule: Host(`seerr.saulix.com`)
+      traefik.http.routers.seerr-websecure.entrypoints: websecure
+      traefik.http.routers.seerr-websecure.rule: Host(`seerr.saulix.com`)
+      traefik.http.routers.seerr-websecure.service: seerr
+      traefik.http.routers.seerr-websecure.tls: "true"
+      traefik.http.services.seerr.loadbalancer.server.port: "5055"
+
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    user: "901:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges=true]
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 1
+    tmpfs:
+      - /run:uid=901,gid=1000,mode=0750,exec,nosuid,nodev
+      - /tmp:uid=901,gid=1000,mode=0750,noexec,nosuid,nodev
+    environment:
+      TZ: Europe/Riga
+      UMASK: "007"
+    volumes:
+      - /srv/prowlarr/config:/config
+    restart: unless-stopped
+    networks: [indexers, dokploy-network]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: dokploy-network
+      traefik.http.routers.prowlarr.entrypoints: web
+      traefik.http.routers.prowlarr.middlewares: redirect-to-https@file
+      traefik.http.routers.prowlarr.rule: Host(`prowlarr.saulix.com`)
+      traefik.http.routers.prowlarr-websecure.entrypoints: websecure
+      traefik.http.routers.prowlarr-websecure.rule: Host(`prowlarr.saulix.com`)
+      traefik.http.routers.prowlarr-websecure.service: prowlarr
+      traefik.http.routers.prowlarr-websecure.tls: "true"
+      traefik.http.services.prowlarr.loadbalancer.server.port: "9696"
+
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    user: "1000:1000"
+    # FlareSolverr patches its bundled chromedriver at startup, so its ephemeral
+    # container layer must remain writable. It has no host mounts or exposed ports.
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges=true]
+    pids_limit: 512
+    mem_limit: 1536m
+    cpus: 1.5
+    shm_size: 512m
+    tmpfs:
+      - /tmp:uid=1000,gid=1000,mode=0750,nosuid,nodev
+      - /config:uid=1000,gid=1000,mode=0750,noexec,nosuid,nodev
+      - /app/.config:uid=1000,gid=1000,mode=0750,nosuid,nodev
+      - /app/.local:uid=1000,gid=1000,mode=0750,nosuid,nodev
+    environment:
+      TZ: Europe/Riga
+      LOG_LEVEL: info
+      LOG_HTML: "false"
+      CAPTCHA_SOLVER: none
+    restart: unless-stopped
+    networks: [indexers]
+
+  radarr:
+    image: lscr.io/linuxserver/radarr:latest
+    user: "902:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges=true]
+    pids_limit: 384
+    mem_limit: 1536m
+    cpus: 1.5
+    tmpfs:
+      - /run:uid=902,gid=1000,mode=0750,exec,nosuid,nodev
+      - /tmp:uid=902,gid=1000,mode=0750,noexec,nosuid,nodev
+    environment:
+      TZ: Europe/Riga
+      UMASK: "007"
+    volumes:
+      - /srv/radarr/config:/config
+      - /srv/media/movies:/movies
+      - /srv/media/downloads/approved/radarr:/downloads/approved/radarr:ro
+      # Completed torrents are rehomed here for long-term seeding; Radarr still
+      # needs read-only access so delayed imports and retries continue to work.
+      - /mnt/media-library-8tb/seeding:/downloads/seeding:ro
+      - /home/saulix/.media-stack-secrets:/run/secrets/media-stack:ro
+    restart: unless-stopped
+    networks: [requests, indexers, downloads, dokploy-network]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: dokploy-network
+      traefik.http.routers.radarr.entrypoints: web
+      traefik.http.routers.radarr.middlewares: redirect-to-https@file
+      traefik.http.routers.radarr.rule: Host(`radarr.saulix.com`)
+      traefik.http.routers.radarr-websecure.entrypoints: websecure
+      traefik.http.routers.radarr-websecure.rule: Host(`radarr.saulix.com`)
+      traefik.http.routers.radarr-websecure.service: radarr
+      traefik.http.routers.radarr-websecure.tls: "true"
+      traefik.http.services.radarr.loadbalancer.server.port: "7878"
+
+  sonarr:
+    image: lscr.io/linuxserver/sonarr:latest
+    user: "903:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges=true]
+    pids_limit: 384
+    mem_limit: 1536m
+    cpus: 1.5
+    tmpfs:
+      - /run:uid=903,gid=1000,mode=0750,exec,nosuid,nodev
+      - /tmp:uid=903,gid=1000,mode=0750,noexec,nosuid,nodev
+    environment:
+      TZ: Europe/Riga
+      UMASK: "007"
+    volumes:
+      - /srv/sonarr/config:/config
+      - /srv/media/tv:/tv
+      - /srv/media/downloads/approved/sonarr:/downloads/approved/sonarr:ro
+      # Completed torrents are rehomed here for long-term seeding; Sonarr still
+      # needs read-only access so delayed imports and retries continue to work.
+      - /mnt/media-library-8tb/seeding:/downloads/seeding:ro
+    restart: unless-stopped
+    networks: [requests, indexers, downloads, dokploy-network]
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: dokploy-network
+      traefik.http.routers.sonarr.entrypoints: web
+      traefik.http.routers.sonarr.middlewares: redirect-to-https@file
+      traefik.http.routers.sonarr.rule: Host(`sonarr.saulix.com`)
+      traefik.http.routers.sonarr-websecure.entrypoints: websecure
+      traefik.http.routers.sonarr-websecure.rule: Host(`sonarr.saulix.com`)
+      traefik.http.routers.sonarr-websecure.service: sonarr
+      traefik.http.routers.sonarr-websecure.tls: "true"
+      traefik.http.services.sonarr.loadbalancer.server.port: "8989"
+
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    user: "900:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges=true]
+    pids_limit: 256
+    mem_limit: 3g
+    cpus: 2
+    tmpfs:
+      - /run:uid=900,gid=1000,mode=0750,exec,nosuid,nodev
+      - /tmp:uid=900,gid=1000,mode=0750,noexec,nosuid,nodev
+    environment:
+      TZ: Europe/Riga
+      WEBUI_PORT: "8080"
+      TORRENTING_PORT: "6881"
+      UMASK: "007"
+    volumes:
+      - /srv/qbittorrent/config:/config
+      - /srv/media/downloads:/downloads
+      # Explicit child mount: Docker's parent bind is rprivate, so a later host
+      # bind mount under /srv/media/downloads is otherwise invisible here.
+      - /mnt/media-library-8tb/seeding:/downloads/seeding:ro
+    stop_grace_period: 30s
+    restart: unless-stopped
+    networks:
+      downloads:
+        aliases: [torrent.saulix.com]
+      dokploy-network:
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: dokploy-network
+      traefik.http.routers.torrent.entrypoints: web
+      traefik.http.routers.torrent.middlewares: redirect-to-https@file
+      traefik.http.routers.torrent.rule: Host(`torrent.saulix.com`)
+      traefik.http.routers.torrent-websecure.entrypoints: websecure
+      traefik.http.routers.torrent-websecure.rule: Host(`torrent.saulix.com`)
+      traefik.http.routers.torrent-websecure.service: torrent
+      traefik.http.routers.torrent-websecure.tls: "true"
+      traefik.http.services.torrent.loadbalancer.server.port: "8080"
+
+networks:
+  requests:
+  indexers:
+  downloads:
+  dokploy-network:
+    external: true
