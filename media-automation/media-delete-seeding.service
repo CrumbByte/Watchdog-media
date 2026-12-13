@@ -1,0 +1,12 @@
+[Unit]
+Description=Remove rehomed seeding payloads after Arr deletion hooks remove torrents
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/home/saulix/bin/cleanup-deleted-seeding-payloads
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/mnt/media-library-8tb/seeding /srv/radarr/config/scripts /srv/sonarr/config/scripts /run/user/%U

@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-SOURCE=$(cd -- "$(dirname -- "$0")" && pwd)/delete-qbittorrent-on-arr-delete.sh
+SOURCE_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
+SOURCE=$SOURCE_DIR/delete-qbittorrent-on-arr-delete.sh
 [[ -x $SOURCE ]] || { echo "Missing executable source script: $SOURCE" >&2; exit 1; }
+
+install -m 0755 "$SOURCE_DIR/cleanup-deleted-seeding-payloads" /home/saulix/bin/cleanup-deleted-seeding-payloads
+install -m 0644 "$SOURCE_DIR/media-delete-seeding.service" /home/saulix/.config/systemd/user/media-delete-seeding.service
+install -m 0644 "$SOURCE_DIR/media-delete-seeding.timer" /home/saulix/.config/systemd/user/media-delete-seeding.timer
+systemctl --user daemon-reload
+systemctl --user enable --now media-delete-seeding.timer
 
 install_for_app() {
     local app=$1 container="media-$1-1" port target key existing schema payload id
     [[ $app == radarr ]] && port=7878 || port=8989
     target="/srv/$app/config/scripts/delete-qbittorrent-on-arr-delete.sh"
     install -d -m 0750 "/srv/$app/config/scripts"
+    install -d -m 0770 "/srv/$app/config/scripts/delete-qbittorrent-pending"
     install -m 0750 "$SOURCE" "$target"
 
     key=$(docker exec "$container" sed -n 's:.*<ApiKey>\([^<]*\)</ApiKey>.*:\1:p' /config/config.xml | head -n1)

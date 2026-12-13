@@ -49,7 +49,7 @@ The thresholds are in `config/cinema-display-watchdog.default`.
   `--enable`
 - `arcane/media/compose.yaml` — GitOps source for Arcane's `media` project
 - `media-automation/delete-qbittorrent-on-arr-delete.sh` — shared Radarr/Sonarr deletion hook
-- `media-automation/install-delete-hooks` — installs the hook and configures Arr connections
+- `media-automation/install-delete-hooks` — installs the hooks, host worker/timer, and Arr connections
 
 ## Review without changing the host
 
@@ -139,9 +139,12 @@ and long-term seeding:
    now-redundant approved copy. qBittorrent receives this tree read-only.
 5. Deleting a movie or series through Seerr removes it from Radarr/Sonarr. The
    Arr custom connection then runs `delete-qbittorrent-on-arr-delete.sh`, which
-   deletes the matching qBittorrent job with `deleteFiles=true`. For a rehomed
-   torrent this unlinks the seeding hardlink; the Arr deletion removes the
-   library link, so the payload's disk blocks are finally released.
+   deletes the matching qBittorrent job. Because qBittorrent intentionally sees
+   `/downloads/seeding` read-only, the hook writes a hash-scoped pending marker.
+6. `media-delete-seeding.timer` runs the host worker every two minutes. It
+   confirms the torrent no longer exists, then removes only
+   `/mnt/media-library-8tb/seeding/<hash>`. The Arr deletion has already removed
+   the library link, so the payload's disk blocks are finally released.
 
 The deletion hook caches download hashes on Grab/Download because Arr history
 may already be gone by the time a delete event runs. Manual Sonarr torrents must
@@ -155,7 +158,10 @@ no Sonarr history exists. Rehomed torrents are accepted for deletion only when:
 
 These checks prevent an erroneous Arr event from deleting unrelated data. A
 failed or refused deletion keeps the cached hash for diagnosis/retry instead of
-silently discarding it.
+silently discarding it. The host worker independently requires a valid hash
+marker, confirms that qBittorrent no longer has the torrent, and removes only
+the exact matching hash directory. This preserves the read-only qBittorrent
+seeding mount rather than weakening it merely to support deletion.
 
 ### Install or update deletion hooks
 
@@ -168,13 +174,16 @@ cd ~/Watchdog-media
 ```
 
 This copies the version-controlled script into both persistent Arr config
-directories and creates or updates the custom connections for Grab, Download,
-Upgrade, and MovieDelete/SeriesDelete events. Verify in both Arr applications
-under **Settings → Connect**, or inspect the logs:
+directories, installs/enables the user-level host cleanup timer, and creates or
+updates the custom connections for Grab, Download, Upgrade, and
+MovieDelete/SeriesDelete events. Verify in both Arr applications under
+**Settings → Connect**, or inspect the logs:
 
 ```bash
 tail -n 50 /srv/radarr/config/logs/delete-qbittorrent-on-arr-delete.log
 tail -n 50 /srv/sonarr/config/logs/delete-qbittorrent-on-arr-delete.log
+systemctl --user status media-delete-seeding.timer
+journalctl --user -u media-delete-seeding.service -n 50
 ```
 
 A safe manual test can be performed inside an Arr container with the normal

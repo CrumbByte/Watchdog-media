@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SEED_ROOT=/mnt/media-library-8tb/seeding
+SECRET=/home/saulix/.media-stack-secrets
+LOCK=/run/user/$(id -u)/media-delete-seeding.lock
+
+log() { printf '%(%Y-%m-%dT%H:%M:%S%z)T %s\n' -1 "$*"; }
+exec 9>"$LOCK"
+flock -n 9 || exit 0
+[[ -d $SEED_ROOT && -w $SEED_ROOT ]] || { log "DEFER seeding root unavailable or read-only"; exit 0; }
+[[ -r $SECRET ]] || { log "ERROR media stack secret is unreadable"; exit 1; }
+# shellcheck disable=SC1090
+source "$SECRET"
+
+qbit_container=$(docker ps --filter label=com.docker.compose.service=qbittorrent --format '{{.Names}}' | head -1)
+[[ -n $qbit_container ]] || { log "DEFER qBittorrent container unavailable"; exit 0; }
+qbit_info() {
+    local hash=$1
+    docker exec -i -e QB_USER="$QBITTORRENT_USERNAME" -e QB_PASS="$QBITTORRENT_PASSWORD" \
+        "$qbit_container" sh -s -- "$hash" <<'SH'
+hash=$1
+cookie=$(mktemp); trap 'rm -f "$cookie"' EXIT
+curl -fsS -H 'Host: torrent.saulix.com' -c "$cookie" \
+    --data-urlencode "username=$QB_USER" --data-urlencode "password=$QB_PASS" \
+    http://127.0.0.1:8080/api/v2/auth/login >/dev/null
+curl -fsS -H 'Host: torrent.saulix.com' -b "$cookie" \
+    "http://127.0.0.1:8080/api/v2/torrents/info?hashes=$hash"
+SH
+}
+
+for pending_root in /srv/radarr/config/scripts/delete-qbittorrent-pending /srv/sonarr/config/scripts/delete-qbittorrent-pending; do
+    [[ -d $pending_root ]] || continue
+    while IFS= read -r -d '' marker; do
+        filename=${marker##*/}
+        hash=${filename%.pending}
+        if [[ ! $hash =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]]; then
+            log "REFUSE invalid marker $(printf '%q' "$marker")"
+            continue
+        fi
+        info=$(qbit_info "$hash") || { log "DEFER qBittorrent query failed hash=$hash"; continue; }
+        if [[ $(python3 -c 'import json,sys; print(len(json.load(sys.stdin)))' <<<"$info") -ne 0 ]]; then
+            log "DEFER torrent still exists hash=$hash"
+            continue
+        fi
+        payload="$SEED_ROOT/$hash"
+        if [[ -e $payload ]]; then
+            [[ $payload == "$SEED_ROOT/$hash" ]] || { log "REFUSE unsafe payload path hash=$hash"; continue; }
+            rm -rf --one-file-system -- "$payload"
+            log "REMOVED seeding payload hash=$hash marker=$(printf '%q' "$marker")"
+        else
+            log "DONE seeding payload already absent hash=$hash"
+        fi
+        rm -f -- "$marker"
+    done < <(find "$pending_root" -maxdepth 1 -type f -name '*.pending' -print0)
+done

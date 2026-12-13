@@ -4,6 +4,7 @@ set -Eeuo pipefail
 LOG_FILE=/config/logs/delete-qbittorrent-on-arr-delete.log
 SECRETS_FILE=/run/secrets/media-stack
 STATE_DIR=/config/scripts/delete-qbittorrent-state
+PENDING_DIR=/config/scripts/delete-qbittorrent-pending
 QBIT_URL=http://torrent.saulix.com:8080
 
 log() {
@@ -135,10 +136,22 @@ for hash in "${hashes[@]}"; do
         log "DRY-RUN app=$app would remove hash=$hash torrent='$name' item_id=$item_id title='$item_title'"
         continue
     fi
+    if [[ $save_path == /downloads/seeding/${hash,,} ]]; then
+        # qBittorrent intentionally sees the seeding bind mount read-only. Leave
+        # a durable request for the host worker to unlink the exact hash directory
+        # after it confirms that the torrent job is gone.
+        mkdir -p "$PENDING_DIR"
+        printf '%s\t%s\t%s\n' "$app" "$item_id" "$item_title" >"$PENDING_DIR/${hash,,}.pending"
+        chmod 600 "$PENDING_DIR/${hash,,}.pending"
+    fi
     if curl --fail --silent --show-error -b "$cookie" -H 'Host: torrent.saulix.com' \
         --data-urlencode "hashes=$hash" --data-urlencode 'deleteFiles=true' \
         "$QBIT_URL/api/v2/torrents/delete"; then
-        log "REMOVED app=$app hash=$hash torrent='$name' and payload item_id=$item_id title='$item_title'"
+        if [[ $save_path == /downloads/seeding/${hash,,} ]]; then
+            log "REMOVED app=$app hash=$hash torrent='$name'; host payload cleanup queued item_id=$item_id title='$item_title'"
+        else
+            log "REMOVED app=$app hash=$hash torrent='$name' and payload item_id=$item_id title='$item_title'"
+        fi
         removed=$((removed + 1))
     else
         failed=1
