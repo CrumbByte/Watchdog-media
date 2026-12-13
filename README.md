@@ -48,6 +48,8 @@ The thresholds are in `config/cinema-display-watchdog.default`.
 - `install.sh` — installer; it does not enable the service unless passed
   `--enable`
 - `arcane/media/compose.yaml` — GitOps source for Arcane's `media` project
+- `media-automation/delete-qbittorrent-on-arr-delete.sh` — shared Radarr/Sonarr deletion hook
+- `media-automation/install-delete-hooks` — installs the hook and configures Arr connections
 
 ## Review without changing the host
 
@@ -120,6 +122,79 @@ to an obsolete version tag.
 
 The compose file contains no secrets. Runtime secrets remain in host-mounted
 files or Arcane-managed environment configuration and must not be committed.
+
+## Media download and seeding lifecycle
+
+The stack deliberately separates untrusted downloads, imported library files,
+and long-term seeding:
+
+1. qBittorrent downloads to `/srv/media/downloads/complete/{radarr,sonarr}`.
+2. `media-download-validator.timer` runs `~/bin/validate-media-downloads`, checks
+   file types, media streams, language policy, and ClamAV, then asks qBittorrent
+   to move accepted payloads to `/srv/media/downloads/approved/{radarr,sonarr}`.
+3. Radarr/Sonarr imports from the read-only approved path into the library.
+4. `media-seeding-rehome.timer` runs `~/bin/rehome-seeding-torrents`. It verifies
+   every torrent file against an imported library file, creates hardlinks under
+   `/mnt/media-library-8tb/seeding/<hash>`, rechecks the torrent, and removes the
+   now-redundant approved copy. qBittorrent receives this tree read-only.
+5. Deleting a movie or series through Seerr removes it from Radarr/Sonarr. The
+   Arr custom connection then runs `delete-qbittorrent-on-arr-delete.sh`, which
+   deletes the matching qBittorrent job with `deleteFiles=true`. For a rehomed
+   torrent this unlinks the seeding hardlink; the Arr deletion removes the
+   library link, so the payload's disk blocks are finally released.
+
+The deletion hook caches download hashes on Grab/Download because Arr history
+may already be gone by the time a delete event runs. Manual Sonarr torrents must
+also carry a `series-id-N` tag; the validator and deletion hook use that tag when
+no Sonarr history exists. Rehomed torrents are accepted for deletion only when:
+
+- the qBittorrent category matches `radarr` or `sonarr`;
+- the path is exactly `/downloads/seeding/<torrent-hash>`;
+- the torrent has the `library-hardlink` tag; and
+- its content path is below that exact hash directory.
+
+These checks prevent an erroneous Arr event from deleting unrelated data. A
+failed or refused deletion keeps the cached hash for diagnosis/retry instead of
+silently discarding it.
+
+### Install or update deletion hooks
+
+The compose project must first include the media secrets mount for both Radarr
+and Sonarr. After Arcane has deployed that compose revision, run:
+
+```bash
+cd ~/Watchdog-media
+./media-automation/install-delete-hooks
+```
+
+This copies the version-controlled script into both persistent Arr config
+directories and creates or updates the custom connections for Grab, Download,
+Upgrade, and MovieDelete/SeriesDelete events. Verify in both Arr applications
+under **Settings → Connect**, or inspect the logs:
+
+```bash
+tail -n 50 /srv/radarr/config/logs/delete-qbittorrent-on-arr-delete.log
+tail -n 50 /srv/sonarr/config/logs/delete-qbittorrent-on-arr-delete.log
+```
+
+A safe manual test can be performed inside an Arr container with the normal
+`Test` connection button. Do not test a real delete with an arbitrary hash.
+
+### Orphan audit
+
+When a deletion appears incomplete, check all three layers rather than only the
+library directory:
+
+```bash
+# Arr library/queue state
+# qBittorrent category, hash, save_path, content_path and tags
+# /mnt/media-library-8tb/seeding/<hash> on the host
+```
+
+A file directly under `/srv/media/movies` that is not a Radarr movie path is a
+manual/orphan file and bypassed the validator/import lifecycle. It should be
+identified and either imported deliberately or removed. Do not automatically
+delete every item absent from Seerr: manually managed media can be legitimate.
 
 ## Deployment policy
 

@@ -186,6 +186,9 @@ services:
       # Completed torrents are rehomed here for long-term seeding; Sonarr still
       # needs read-only access so delayed imports and retries continue to work.
       - /mnt/media-library-8tb/seeding:/downloads/seeding:ro
+      # The Arr deletion hook uses qBittorrent's authenticated API to remove the
+      # torrent and its seeding hardlink when a series is deleted in Seerr/Sonarr.
+      - /home/saulix/.media-stack-secrets:/run/secrets/media-stack:ro
     restart: unless-stopped
     networks: [requests, indexers, downloads, dokploy-network]
     labels:

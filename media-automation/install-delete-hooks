@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+SOURCE=$(cd -- "$(dirname -- "$0")" && pwd)/delete-qbittorrent-on-arr-delete.sh
+[[ -x $SOURCE ]] || { echo "Missing executable source script: $SOURCE" >&2; exit 1; }
+
+install_for_app() {
+    local app=$1 container="media-$1-1" port target key existing schema payload id
+    [[ $app == radarr ]] && port=7878 || port=8989
+    target="/srv/$app/config/scripts/delete-qbittorrent-on-arr-delete.sh"
+    install -d -m 0750 "/srv/$app/config/scripts"
+    install -m 0750 "$SOURCE" "$target"
+
+    key=$(docker exec "$container" sed -n 's:.*<ApiKey>\([^<]*\)</ApiKey>.*:\1:p' /config/config.xml | head -n1)
+    [[ -n $key ]] || { echo "Unable to read $app API key" >&2; exit 1; }
+    existing=$(docker exec "$container" curl -fsS -H "X-Api-Key: $key" "http://127.0.0.1:$port/api/v3/notification")
+    schema=$(docker exec "$container" curl -fsS -H "X-Api-Key: $key" "http://127.0.0.1:$port/api/v3/notification/schema")
+    payload=$(python3 - "$app" "$existing" "$schema" <<'PY'
+import json,sys
+app=sys.argv[1]
+items=json.loads(sys.argv[2])
+schema=json.loads(sys.argv[3])
+item=next((x for x in items if x.get("name") == "Delete qBittorrent torrent on Arr delete"), None)
+if item is None and app == "radarr":
+    item=next((x for x in items if x.get("name") == "Delete qBittorrent torrent on movie delete"), None)
+base=item or next(x for x in schema if x.get("implementation") == "CustomScript")
+base["name"]="Delete qBittorrent torrent on Arr delete"
+for field in base.get("fields",[]):
+    if field.get("name") == "path": field["value"]="/config/scripts/delete-qbittorrent-on-arr-delete.sh"
+for key in list(base):
+    if key.startswith("on") and isinstance(base[key], bool): base[key]=False
+base["onGrab"]=True
+base["onDownload"]=True
+base["onUpgrade"]=True
+if app == "radarr": base["onMovieDelete"]=True
+else: base["onSeriesDelete"]=True
+print(json.dumps(base,separators=(",",":")))
+PY
+)
+    id=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("id", ""))' <<<"$payload")
+    if [[ $id =~ ^[0-9]+$ ]]; then
+        docker exec -i "$container" curl -fsS -X PUT -H "X-Api-Key: $key" -H 'Content-Type: application/json' \
+            --data-binary @- "http://127.0.0.1:$port/api/v3/notification/$id" <<<"$payload" >/dev/null
+    else
+        docker exec -i "$container" curl -fsS -X POST -H "X-Api-Key: $key" -H 'Content-Type: application/json' \
+            --data-binary @- "http://127.0.0.1:$port/api/v3/notification" <<<"$payload" >/dev/null
+    fi
+    echo "Installed and configured $app deletion hook"
+}
+
+install_for_app radarr
+install_for_app sonarr
